@@ -1,4 +1,6 @@
 import math
+import numbers
+import operator
 
 import torch
 import torch.nn.functional as F
@@ -58,6 +60,30 @@ def cal_similarity(
     return similarity_cos.mean(dim=-2).softmax(dim=-1)
 
 
+_RETAIN_DIRECTIONS = ("last", "first", "last_percent", "first_percent")
+
+
+def _validate_positive_int(name: str, value) -> int:
+    try:
+        value = operator.index(value)
+    except TypeError:
+        raise ValueError(f"{name} must be an integer, got {value!r}") from None
+    if value < 1:
+        raise ValueError(f"{name} must be a positive integer, got {value}")
+    return value
+
+
+def _validate_fraction(name: str, value) -> float:
+    if not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a real number, got {value!r}")
+    value = float(value)
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {value}")
+    if not 0.0 <= value <= 1.0:
+        raise ValueError(f"{name} must be in [0, 1], got {value}")
+    return value
+
+
 class R1KV:
     def __init__(
         self,
@@ -68,12 +94,26 @@ class R1KV:
         retain_ratio: float = 0.1,
         retain_direction: str = "last",
     ):
-        assert budget - window_size > 0, "budget must be greater than window_size"
+        window_size = _validate_positive_int("window_size", window_size)
+        budget = _validate_positive_int("budget", budget)
+        if budget <= window_size:
+            raise ValueError(
+                f"budget must be greater than window_size, got budget={budget} and window_size={window_size}"
+            )
+        kernel_size = _validate_positive_int("kernel_size", kernel_size)
+        if kernel_size % 2 == 0:
+            raise ValueError(
+                f"kernel_size must be odd so that max_pool1d preserves the score length, got {kernel_size}"
+            )
+        if retain_direction not in _RETAIN_DIRECTIONS:
+            raise ValueError(
+                f"retain_direction must be one of {_RETAIN_DIRECTIONS}, got {retain_direction!r}"
+            )
         self.budget = budget
         self.window_size = window_size
         self.kernel_size = kernel_size
-        self.mix_lambda = mix_lambda
-        self.retain_ratio = retain_ratio
+        self.mix_lambda = _validate_fraction("mix_lambda", mix_lambda)
+        self.retain_ratio = _validate_fraction("retain_ratio", retain_ratio)
         self.retain_direction = retain_direction
 
     def update_kv(
