@@ -146,6 +146,69 @@ count read back from every worker** — so it confirms compression is *active*
 (a broken build silently runs Full-KV at a nearly identical accuracy). Set
 `VLLM_V1_R_KV_TRACE=1` to log each `[RKV-COMPACT]` / `[RKV-SKIP]` event.
 
+## Troubleshooting
+
+Issues hit while following this guide on a fresh 8× H200 box (Ubuntu 24.04,
+NVIDIA driver 580.178.04, Python 3.12). Each entry gives the symptom, the cause,
+and a fix that was verified there.
+
+### `pip install -e vllm-src` compiles every CUDA kernel
+
+**Cause.** A plain editable install builds all of vLLM's C++/CUDA extensions
+from source, which takes a long time and needs a CUDA toolchain that matches
+torch. The R-KV patch only changes Python files (`vllm/rkv/` plus the 13 wired
+files), so nothing actually needs recompiling.
+
+**Fix.** Reuse the compiled extensions from the official `vllm==0.25.1` wheel,
+which is built from the same pinned commit:
+
+```bash
+pip download vllm==0.25.1 --no-deps -d wheels/
+VLLM_USE_PRECOMPILED=1 \
+VLLM_PRECOMPILED_WHEEL_LOCATION="$(ls wheels/vllm-0.25.1-*.whl)" \
+  pip install -e vllm-src
+```
+
+This took under 5 minutes on H200. `pip` lists the result as
+`vllm 0.25.2.dev0+g752a3a504.d<date>.precompiled`, which is expected for the
+patched tree. The wheel pulls `torch 2.11.0+cu130`, so the driver must support
+CUDA 13 (validated with 580.178.04).
+
+### Unit tests fail with `Tried to register an operator (vllm::all_reduce(...)) ... multiple times`
+
+In an environment where `vllm-src` is installed (editable),
+`python -m unittest tests.test_rkv_algo tests.test_rkv_integration` ends with
+`FAILED (errors=3)`: the three `TestPagedCompaction` tests raise this
+`RuntimeError`. They pass when run on their own.
+
+**Cause.** A test-isolation issue, not an R-KV bug. The tests stub `vllm` with
+`__path__ = []` so that the lazy `vllm.distributed.parallel_state` import in
+`rkv/integration.py` fails and is skipped. setuptools' editable-install finder
+still resolves `vllm.distributed` to `vllm-src`, so the real module is imported
+and registers its custom ops. `test_tp_group_mismatch_fails_closed` then deletes
+those `sys.modules` entries instead of restoring them, and the next test
+re-imports the module, registering the ops a second time.
+
+**Fix.** Run these GPU-free tests in an environment without vLLM, which is what
+they are written for (25/25 pass):
+
+```bash
+python3 -m venv /tmp/rkv-cpu && source /tmp/rkv-cpu/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install numpy
+python -m unittest tests.test_rkv_algo tests.test_rkv_integration
+```
+
+Or, inside the vLLM environment, run `TestPagedCompaction` in a separate process:
+
+```bash
+python -m unittest tests.test_rkv_integration.TestPagedCompaction
+python -m unittest tests.test_rkv_algo \
+  tests.test_rkv_integration.TestCompactionSafety tests.test_rkv_integration.TestConfigValidation
+```
+
+The permanent fix is for that test to restore the previous `sys.modules` entries
+in its `finally` block rather than deleting them.
+
 ## Documentation
 
 - [`docs/DESIGN.md`](docs/DESIGN.md) — the algorithm and the core design tension.

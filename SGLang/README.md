@@ -266,6 +266,98 @@ server configuration (all set for you by `launch_server.sh`):
 
 ---
 
+## Troubleshooting
+
+Issues hit while following this guide on a fresh 8× H200 box (Ubuntu 24.04,
+NVIDIA driver 580.178.04, Python 3.12). Each entry gives the symptom, the cause,
+and a fix that was verified there.
+
+### Step 0: `conda` is not available
+
+Any Python 3.12 virtual environment works. On Ubuntu 24.04 the system Python
+lacks `ensurepip` unless `python3.12-venv` is installed, so `uv` is the quickest
+route:
+
+```bash
+uv venv --python 3.12 --seed ~/venvs/rkv-sglang   # --seed installs pip
+source ~/venvs/rkv-sglang/bin/activate
+```
+
+### Step 2: `pip install -e "sglang-src/python"` fails with `error: can't find Rust compiler`
+
+**Cause.** SGLang v0.5.14 builds a required PyO3 extension,
+`sglang.srt.grpc._core`, from `sglang-src/rust/sglang-grpc` via setuptools-rust.
+It needs the Rust toolchain pinned in
+`sglang-src/rust/sglang-grpc/rust-toolchain.toml` (1.90), and `protoc` for
+`tonic-build`.
+
+**Fix.** Install both in your home directory (no root needed), then rerun the
+command:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+  | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.90
+curl -sSfL -o /tmp/protoc.zip \
+  https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-x86_64.zip
+unzip -q -o /tmp/protoc.zip -d ~/.local/protoc-29.3
+export PATH="$HOME/.cargo/bin:$PATH"
+export PROTOC="$HOME/.local/protoc-29.3/bin/protoc"
+pip install -e "sglang-src/python" --extra-index-url https://docs.sglang.ai/whl/cu129/
+```
+
+### Step 2: `No matching distribution found for torch==2.11.0+cu129`
+
+**Cause.** `https://docs.sglang.ai/whl/cu129/` hosts `sglang-kernel`, but not the
+`+cu129` builds of torch, torchvision and torchaudio; those are on PyTorch's own
+index. Do not skip this step: after the editable install alone, the environment
+mixes PyPI's `torch 2.11.0` (a CUDA 13 build) with `sglang-kernel 0.4.4+cu129`.
+
+**Fix.** Add PyTorch's cu129 index:
+
+```bash
+pip install -r requirements-rkv.txt \
+  --extra-index-url https://docs.sglang.ai/whl/cu129/ \
+  --extra-index-url https://download.pytorch.org/whl/cu129
+python3 -c "import torch; print(torch.__version__, torch.version.cuda)"   # 2.11.0+cu129 12.9
+```
+
+### `pip check` reports `sglang 0.5.14 has requirement cuda-python>=13.0, but you have cuda-python 12.9.x`
+
+Expected with the CUDA 12.9 pin, which brings `cuda-python` 12.9. It had no
+visible effect on H200: all unit tests, the smoke tests, the Step 5 eval and the
+GSM8K benchmark in [`docs/REPRODUCE.md`](docs/REPRODUCE.md) passed.
+
+### Step 3: the number of tests differs from the comments
+
+The suites have grown since those counts were written: `test_rkv_integration.py`
+now runs 53 tests and `test_rkv_prefill_integration.py` 16 (96 in total). What
+matters is that every file prints `OK` and `test_cross_repo_parity.py` prints
+`ALL PARITY CHECKS PASSED (bit-for-bit)`.
+
+### Step 5: far fewer than "~180+" `R-KV compacted` lines
+
+**Cause.** The ~180+ figure was measured when `benchmark/launch_server.sh`
+defaulted to `BUFFER=16`. The default is now `BUFFER=128`, so each request
+compacts once every 128 generated tokens instead of every 16. With the default,
+`--n 20` gives about 16 compaction lines; accuracy is the same (19/20 in both
+cases on H200).
+
+**Fix.** Nothing is broken. To reproduce the original figure, start the server
+with `BUFFER=16`:
+
+```bash
+BUFFER=16 MODEL=/path/to/Qwen2.5-Math-7B-Instruct bash benchmark/launch_server.sh rkv 512
+python3 benchmark/eval.py --n 20 --concurrency 8 --label rkv_b512_buf16   # 208 lines on H200
+```
+
+### `result.jsonl` and `tmp_output_srt.txt` appear in `git status`
+
+SGLang's GSM8K harness (`bench_sglang.py`, used in
+[`docs/REPRODUCE.md`](docs/REPRODUCE.md) §4) writes these files into the current
+directory. Run it from a scratch directory, or delete them afterwards.
+
+---
+
 ## Learn more
 
 - [`docs/DESIGN.md`](docs/DESIGN.md) — architecture, the paged-pool tension, the
