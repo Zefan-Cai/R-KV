@@ -35,6 +35,10 @@ class RKVConfig:
     mix_lambda: float = 0.07
     retain_ratio: float = 0.1
     retain_direction: str = "last"
+    # Opt-in eviction diagnostics collected by :class:`RKVCompressor`.
+    # Off by default; purely observational — enabling it never changes
+    # which tokens are evicted or the compaction itself.
+    collect_stats: bool = False
 
     def make_r1kv(self) -> R1KV | None:
         if not self.enabled:
@@ -84,6 +88,12 @@ class RKVCompressor:
         # the cache manager's free pool. Populated by maybe_compress and
         # drained by the scheduler after each forward.
         self._pending_free_slots: list[torch.Tensor] = []
+        # Opt-in diagnostics (config.collect_stats). ``layer_stats`` maps
+        # layer_id -> cumulative aggregates; ``stats_events`` holds one
+        # entry per (uid, layer_id) compression in occurrence order.
+        # Both stay empty unless the flag is set.
+        self.layer_stats: dict[int, dict[str, float]] = {}
+        self.stats_events: list[dict[str, float]] = []
 
     @property
     def is_enabled(self) -> bool:
@@ -161,6 +171,10 @@ class RKVCompressor:
         (typically on the last layer); ``device_len``/``cached_len``
         remain logical token counts so positions and the stop condition
         are unaffected.
+
+        When ``config.collect_stats`` is enabled, each compression and
+        each no-query-window skip is recorded on ``self.layer_stats`` /
+        ``self.stats_events`` (see :meth:`reset_stats`).
         """
         if self.r1kv is None or batch.is_prefill:
             return None
@@ -203,11 +217,15 @@ class RKVCompressor:
                 # Without a recorded window we have nothing to score
                 # against; skip this request rather than guessing.
                 new_lens.append(source_len)
+                if self.config.collect_stats:
+                    self._record_skip(layer_id)
                 continue
             queries = queries.unsqueeze(0).to(device=keys.device, dtype=keys.dtype)
 
             new_keys, new_values = self.r1kv.update_kv(keys, queries, values)
             new_len = new_keys.size(-2)
+            if self.config.collect_stats:
+                self._record_compression(layer_id, req.uid, source_len, new_len)
             dst = slots[:new_len]
             flat_k[dst] = new_keys.squeeze(0).permute(1, 0, 2)
             flat_v[dst] = new_values.squeeze(0).permute(1, 0, 2)
@@ -221,6 +239,54 @@ class RKVCompressor:
                 if layer_id == self.num_layers - 1:
                     self._pending_free_slots.append(slots[new_len:].to(torch.int32))
         return new_lens if any_compressed else None
+
+    # ------------------------------------------------------------------
+    # opt-in statistics
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _new_layer_stats() -> dict[str, float]:
+        return {
+            "compressions": 0,
+            "tokens_in": 0,
+            "tokens_kept": 0,
+            "tokens_evicted": 0,
+            "skipped_no_window": 0,
+            "compression_ratio": 0.0,
+        }
+
+    def _record_compression(
+        self, layer_id: int, uid: int, source_len: int, new_len: int
+    ) -> None:
+        evicted = source_len - new_len
+        self.stats_events.append(
+            {
+                "uid": uid,
+                "layer_id": layer_id,
+                "source_len": source_len,
+                "new_len": new_len,
+                "tokens_evicted": evicted,
+                "compression_ratio": source_len / new_len,
+            }
+        )
+        agg = self.layer_stats.setdefault(layer_id, self._new_layer_stats())
+        agg["compressions"] += 1
+        agg["tokens_in"] += source_len
+        agg["tokens_kept"] += new_len
+        agg["tokens_evicted"] += evicted
+        agg["compression_ratio"] = agg["tokens_in"] / agg["tokens_kept"]
+
+    def _record_skip(self, layer_id: int) -> None:
+        agg = self.layer_stats.setdefault(layer_id, self._new_layer_stats())
+        agg["skipped_no_window"] += 1
+
+    def reset_stats(self) -> None:
+        """Zero every per-layer aggregate and clear the event list.
+
+        Subsequent compressions accumulate only new events on a clean
+        slate. Does not touch the query buffer or pending free slots.
+        """
+        self.layer_stats.clear()
+        self.stats_events.clear()
 
     def drain_pending_free_slots(self) -> torch.Tensor | None:
         """Return and clear the pending free-slot indices.
