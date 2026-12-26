@@ -552,15 +552,18 @@ def CausalLM_forward(
         return_dict if return_dict is not None else self.config.use_return_dict
     )
 
-    # sample-level statistics
-    if len(past_key_values) == 0:
+    # Decode mutates the compression flag for the next token. Each fresh
+    # cache must start with the original prefill policy and its own count.
+    if not hasattr(self, "_prefill_compression"):
+        self._prefill_compression = self.config.compression
+    if past_key_values is None or len(past_key_values) == 0:
+        self.length = 0
+        for layer in self.model.layers:
+            layer.self_attn.config.compression = self._prefill_compression
         if self.config.compression_content == "think":
             self.after_think = False
 
-    if not hasattr(self, "length"):
-        self.length = input_ids.shape[1]
-    else:
-        self.length += input_ids.shape[1]
+    self.length = getattr(self, "length", 0) + input_ids.shape[1]
 
     # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
     outputs = self.model(
